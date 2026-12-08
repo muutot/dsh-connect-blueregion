@@ -1,0 +1,8 @@
+node_modules/
+.npmrc
+*.log
+*.tmp
+_session_*.jsonl
+_probe*.mjs
+_*.mjs
+.DS_Store
