@@ -66,6 +66,34 @@
    * @returns {Promise<Object>} 成功 resolve 响应 JSON，失败 reject 归一化错误
    */
   function getOnce(cfg, path, params) {
+    if (cfg && cfg.proxy) {
+      return new Promise(function (resolve, reject) {
+        var url = new URL('/blueregion/gateway', location.origin);
+        url.searchParams.set('path', path);
+        if (cfg.accountId) url.searchParams.set('account', cfg.accountId);
+        if (params) Object.keys(params).forEach(function (k) {
+          if (params[k] !== undefined && params[k] !== null) url.searchParams.set(k, params[k]);
+        });
+        var ctrl = new AbortController();
+        var timer = setTimeout(function () { ctrl.abort(); }, TIMEOUT_MS);
+        fetch(url.toString(), { signal: ctrl.signal, headers: { Accept: 'application/json' } })
+          .then(function (resp) {
+            clearTimeout(timer);
+            return resp.text().then(function (text) {
+              var body = null;
+              try { body = text ? JSON.parse(text) : null; } catch (e) {}
+              if (!resp.ok) {
+                var nerr = normalizeError(null, resp.status);
+                if (body && body.error) nerr.message = typeof body.error === 'string' ? body.error : (body.error.message || nerr.message);
+                reject(nerr);
+                return;
+              }
+              if (!body || typeof body !== 'object') { reject({ status: resp.status, code: 'bad_response', message: '代理响应非法' }); return; }
+              resolve(body);
+            });
+          }).catch(function (err) { clearTimeout(timer); reject(normalizeError(err)); });
+      });
+    }
     return new Promise(function (resolve, reject) {
       // 规范化网关地址: 去尾斜杠, 并容错去掉误填的 /v1 版本后缀
       // (面板请求的 path 自带 /v1 前缀, base 若再带 /v1 会拼出 /v1/v1/... 导致网关 404)
@@ -152,8 +180,9 @@
   // ---- 业务接口 ----
   function summary(cfg, window_) { return get(cfg, '/v1/usage/summary', { window: window_ || 'today' }); }
   // DSH plugin route: one cached, server-aggregated payload for all period views.
-  function panelData(window_) {
+  function panelData(window_, accountId) {
     var url='/blueregion/panel-data?window='+encodeURIComponent(window_||'today');
+    if (accountId) url += '&account=' + encodeURIComponent(accountId);
     return fetch(url,{headers:{'Accept':'application/json'}}).then(function(resp){
       return resp.text().then(function(text){ var body=null; try{body=text?JSON.parse(text):null}catch(e){}; if(!resp.ok) throw {status:resp.status,code:'http',message:(body&&body.error)||('HTTP '+resp.status)}; if(!body||typeof body!=='object') throw {status:resp.status,code:'bad_response',message:'面板聚合响应非法'}; return body; });
     });

@@ -70,6 +70,8 @@
     cache: { trend: null, trendPeriod: null, creditTrend: null, creditTrendPeriod: null, hourly: null, hourlyCredit: null, model: null, provider: null, byModelMonth: null } // 主题切换重建图表用
   };
 
+  function cacheIdentity() { return state.cfg && state.cfg.proxy ? ('account:' + (state.cfg.accountId || '')) : (state.cfg && state.cfg.apiKey || ''); }
+
   // ---------- 本地缓存（window.BRU.cache）----------
   // 网关 403（Key 超量临时封禁）等异常时回退最近一次成功快照：
   // 目录/.consumer 无 TTL 长期有效；用量快照按 period:endpoint 存储，超 30 天丢弃。
@@ -499,27 +501,30 @@
           // DSH embed: switch account in-place — fetch that account's config.js, update cfg,
           // reload data without a full page navigation so charts animate via setOption.
           selectedId = a.id;
-          var switchSeq = state.accountGen + 1;   // the config response for THIS click is the only one allowed to apply
+          state.accountGen += 1;
+          state.inFlight = false;
+          var switchSeq = state.accountGen;   // the config response for THIS click is the only one allowed to apply
           list.forEach(function (x) { var it = menu.querySelector('[data-id="' + x.id + '"]'); if (it) it.classList.toggle('active', x.id === selectedId); });
           renderBtn();
           try { history.replaceState(null, '', '/blueregion/panel/index.html?account=' + encodeURIComponent(a.id)); } catch (_) {}
           fetch('/blueregion/panel/config.js?account=' + encodeURIComponent(a.id) + '&t=' + Date.now())
             .then(function (r) { return r.text(); })
             .then(function (txt) {
-              if (switchSeq !== state.accountGen + 1) return;   // a newer click already won
+              if (switchSeq !== state.accountGen) return;   // a newer click already won
               var sandbox = { window: {} };
               new Function('window', txt)(sandbox.window);
               var nc = sandbox.window.APP_CONFIG || {};
               // update only account-specific fields; keep UI prefs (theme/numberStyle/trendDays)
               if (state.cfg) {
-                state.cfg.apiKey = nc.apiKey || state.cfg.apiKey;
+                state.cfg.apiKey = nc.proxy ? '' : (nc.apiKey || state.cfg.apiKey);
+                state.cfg.proxy = !!nc.proxy;
+                state.cfg.accountId = String(nc.accountId || a.id);
                 state.cfg.dailyCreditLimit = toNum(nc.dailyCreditLimit);
                 state.cfg.weeklyCreditLimit = toNum(nc.weeklyCreditLimit);
                 state.cfg.monthlyCreditLimit = toNum(nc.monthlyCreditLimit);
               }
               window.APP_CONFIG = nc;
               resetAccountState();
-              state.accountGen++;   // invalidate any in-flight request for the old key
               state.inFlight = false; // allow immediate load for the new key
               if (window.BRU && window.BRU.charts) window.BRU.charts.setAnimateOnce();
               loadAll();
@@ -533,10 +538,9 @@
       // resolve consumer ids for names not yet cached (server may return empty consumer)
       var cfg = window.APP_CONFIG || {};
       var base = String(cfg.gatewayBaseUrl || '').replace(/\/+$/, '').replace(/\/v\d+$/, '');
-      // current key is available; resolve it and cache under current id
-      if (base && cfg.apiKey && selectedId && !names[selectedId]) {
-        fetch(base + '/v1/models', { headers: { Authorization: 'Bearer ' + cfg.apiKey } })
-          .then(function (r) { return r.json(); })
+      // resolve consumer id under the selected account (server proxy in DSH embed)
+      if ((base || cfg.proxy) && selectedId && !names[selectedId]) {
+        API.models(cfg)
           .then(function (m) {
             if (m && m.consumer && m.consumer.startsWith('api-key-')) {
               names[selectedId] = m.consumer; writeNames(names);
@@ -548,29 +552,44 @@
     }).catch(function () { wrap.style.display = 'none'; });
   }
   // ---------- 数据编排 ----------
-  /** 统一取数：summary(window) 供 KPI+环比；by-*(window)；performance；daily 供趋势；今日加 hourly 分时；非本月额外取 byModel(month) 供月进度条 */
+  /** 统一取数：所有面板数据都从后端 /panel-data 读取，前端不再直连网关兜底。 */
   function fetchAll(cfg) {
     var p = periodParams(state.period);
-    var trendDays = p.days || cfg.trendDays || 14;
-    var fetchDirect = function () {
-      var jobs = {
-        summary: API.summary(cfg, p.window),
-        byModel: API.byModel(cfg, p.window),
-        byProvider: API.byProvider(cfg, p.window),
-        perf: API.performance(cfg, p.hours, 'model'),
-        daily: API.daily(cfg, trendDays),
-        dailyCredit: API.dailyCredit(cfg, trendDays)
+    var fulfilled = function (v) { return { status: 'fulfilled', value: v }; };
+    var rejected = function (e) { return { status: 'rejected', reason: e }; };
+    var summaryFromTotals = function (t) {
+      var req = Number(t && t.inputTokens) || 0;
+      var rsp = Number(t && t.outputTokens) || 0;
+      var cached = Number(t && t.cachedTokens) || 0;
+      return {
+        data: {
+          req_tokens: req,
+          rsp_tokens: rsp,
+          cached_tokens: cached,
+          total_tokens: Number(t && t.totalTokens) || (req + rsp),
+          request_count: Number(t && t.requestCount) || 0,
+          cache_hit_rate: req > 0 ? cached / req : null
+        }
       };
-      if (state.period === 'today') { jobs.hourly = API.hourly(cfg); jobs.hourlyCredit = API.hourlyCredit(cfg); }
-      if (state.period !== 'month') jobs.byModelMonth = API.byModel(cfg, 'month');
-      var names = Object.keys(jobs);
-      return allSettled(names.map(function (n) { return jobs[n]; })).then(function (r) {
-        var out = {}; names.forEach(function (n, i) { out[n] = r[i]; }); return out;
-      });
     };
-    // Direct gateway fan-out is the stable path; /panel-data stays available as a server cache for
-    // the composer summary and future callers, but the dashboard must not depend on it (500 => UI error banner).
-    return fetchDirect();
+    return API.panelData(p.window, state.cfg && state.cfg.accountId).then(function (d) {
+      var summaryValue = d.summaryRaw && d.summaryRaw.data ? d.summaryRaw : summaryFromTotals(d.totals);
+      var out = {
+        summary: fulfilled(summaryValue),
+        byModel: fulfilled({ data: (d.models || []).map(function (m) { return { model: m.model, total_tokens: m.totalTokens, request_count: m.requestCount, credit: m.credit }; }) }),
+        byProvider: fulfilled(d.providers || { data: [] }),
+        perf: fulfilled(d.performance || { data: [] }),
+        daily: fulfilled(d.daily || { data: [] }),
+        dailyCredit: fulfilled(d.dailyCredit || { data: [] }),
+        hourly: fulfilled(d.hourly || { data: [] }),
+        hourlyCredit: fulfilled(d.hourlyCredit || { data: [] }),
+        byModelMonth: fulfilled(d.byModelMonth || (d.window === 'month' ? d.byModel : null) || { data: [] })
+      };
+      return out;
+    }).catch(function (err) {
+      var empty = rejected(err || { code: 'panel_data', message: 'panel-data unavailable' });
+      return { summary: empty, byModel: empty, byProvider: empty, perf: empty, daily: empty, dailyCredit: empty, hourly: empty, hourlyCredit: empty, byModelMonth: empty };
+    });
   }
 
   /** performance 数据中取第一个模型的 ttft_avg_ms 作为整体均值（接口已按窗口聚合） */
@@ -612,7 +631,7 @@
     setCardState($('card-provider'), preloaded ? 'ready' : 'loading');
     setCardState($('card-table'), preloaded ? 'ready' : 'loading');
     if (isToday) {
-      if (!preloaded || CACHE.readUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, 'today', 'hourly')) {
+      if (!preloaded || CACHE.readUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), 'today', 'hourly')) {
         setCardState($('card-hourly'), 'ready');
       } else {
         setCardState($('card-hourly'), 'loading');
@@ -645,13 +664,13 @@
       // --- KPI（全周期统一走 summary，自带环比 compare） ---
       if (res.summary.status === 'fulfilled') {
         var v = res.summary.value;
-        var d = v.data;
+        var d = v && v.data ? v.data : {};
         // consumer 回显落缓存（403 时徽标可能拿不到，这里是最可靠的来源）
         if (v.consumer) {
           state.consumer = v.consumer;
-          CACHE.saveConsumer(state.cfg.gatewayBaseUrl, state.cfg.apiKey, v.consumer);
+          CACHE.saveConsumer(state.cfg.gatewayBaseUrl, cacheIdentity(), v.consumer);
         }
-        CACHE.saveUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, state.period, 'summary', v);
+        CACHE.saveUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), state.period, 'summary', v);
         renderKpis({
           requestCount: d.request_count,
           totalTokens: (d.req_tokens || 0) + (d.rsp_tokens || 0),
@@ -679,12 +698,12 @@
       if (res.dailyCredit && res.dailyCredit.status === 'fulfilled') {
         state.cache.creditTrend = res.dailyCredit.value.data || [];
         state.cache.creditTrendPeriod = state.period;
-        CACHE.saveUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, state.period, 'dailyCredit', res.dailyCredit.value);
+        CACHE.saveUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), state.period, 'dailyCredit', res.dailyCredit.value);
       } else {
         state.cache.creditTrend = null;
         state.cache.creditTrendPeriod = null;
         // 网络失败/旧后端 404：回退当前周期的 dailyCredit 快照；没有快照则用本月 by-model 兜底
-        var creditSnap = CACHE.readUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, state.period, 'dailyCredit');
+        var creditSnap = CACHE.readUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), state.period, 'dailyCredit');
         if (creditSnap) {
           state.cache.creditTrend = creditSnap.data.data || [];
           state.cache.creditTrendPeriod = state.period;
@@ -698,10 +717,10 @@
       if (isToday) {
         if (res.hourlyCredit && res.hourlyCredit.status === 'fulfilled') {
           state.cache.hourlyCredit = res.hourlyCredit.value.data || [];
-          CACHE.saveUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, 'today', 'hourlyCredit', res.hourlyCredit.value);
+          CACHE.saveUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), 'today', 'hourlyCredit', res.hourlyCredit.value);
         } else {
           state.cache.hourlyCredit = null;
-          var hourlyCreditSnap = CACHE.readUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, 'today', 'hourlyCredit');
+          var hourlyCreditSnap = CACHE.readUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), 'today', 'hourlyCredit');
           if (hourlyCreditSnap) state.cache.hourlyCredit = hourlyCreditSnap.data.data || [];
         }
         handleHourly(res.hourly);
@@ -710,7 +729,7 @@
       // --- 模型分布 / 明细表（共用 by-model） ---
       if (res.byModel.status === 'fulfilled') {
         var list = res.byModel.value.data || [];
-        CACHE.saveUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, state.period, 'byModel', res.byModel.value);
+        CACHE.saveUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), state.period, 'byModel', res.byModel.value);
         state.cache.model = list;
         state.tableRows = list;
         renderModelChart(list);
@@ -719,7 +738,7 @@
       } else {
         anyFail = true; failedJobs.push('by-model(' + (res.byModel.reason && (res.byModel.reason.code || res.byModel.reason.status) || '?') + ')');
         restrictedFail = restrictedFail || (res.byModel.reason && res.byModel.reason.code === 'restricted');
-        var byModelSnap = CACHE.readUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, state.period, 'byModel');
+        var byModelSnap = CACHE.readUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), state.period, 'byModel');
         if (byModelSnap) {
           state.cache.model = byModelSnap.data.data || [];
           state.tableRows = state.cache.model;
@@ -735,13 +754,13 @@
       // --- 供应商分布 ---
       if (res.byProvider.status === 'fulfilled') {
         var plist = res.byProvider.value.data || [];
-        CACHE.saveUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, state.period, 'byProvider', res.byProvider.value);
+        CACHE.saveUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), state.period, 'byProvider', res.byProvider.value);
         state.cache.provider = plist;
         renderProviderChart(plist);
       } else {
         anyFail = true; failedJobs.push('by-provider(' + (res.byProvider.reason && (res.byProvider.reason.code || res.byProvider.reason.status) || '?') + ')');
         restrictedFail = restrictedFail || (res.byProvider.reason && res.byProvider.reason.code === 'restricted');
-        var byProviderSnap = CACHE.readUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, state.period, 'byProvider');
+        var byProviderSnap = CACHE.readUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), state.period, 'byProvider');
         if (byProviderSnap) {
           state.cache.provider = byProviderSnap.data.data || [];
           renderProviderChart(state.cache.provider);
@@ -755,17 +774,17 @@
         state.cache.byModelMonth = res.byModel.status === 'fulfilled' ? (res.byModel.value.data || []) : null;
       } else if (res.byModelMonth && res.byModelMonth.status === 'fulfilled') {
         state.cache.byModelMonth = res.byModelMonth.value.data || [];
-        CACHE.saveUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, 'month', 'byModelMonth', res.byModelMonth.value);
+        CACHE.saveUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), 'month', 'byModelMonth', res.byModelMonth.value);
       } else {
         state.cache.byModelMonth = null;
       }
       // 非本月分页且本月拉取失败 → 回退缓存月度快照
       if (state.period !== 'month' && !state.cache.byModelMonth) {
-        var monthSnap = CACHE.readUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, 'month', 'byModelMonth');
+        var monthSnap = CACHE.readUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), 'month', 'byModelMonth');
         if (monthSnap) state.cache.byModelMonth = monthSnap.data.data || [];
       }
       if (state.period === 'month' && !state.cache.byModelMonth) {
-        var monthSnap2 = CACHE.readUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, 'month', 'byModel');
+        var monthSnap2 = CACHE.readUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), 'month', 'byModel');
         if (monthSnap2) state.cache.byModelMonth = monthSnap2.data.data || [];
       }
       // 本月逐日 Credit 晚于趋势图数据到达：补渲染一次，让 Credit 折线接上
@@ -787,6 +806,7 @@
         hideHeaderNotice();
       }
     }).catch(function (err) {
+      if (gen !== state.accountGen) return;
       // 编排层异常兜底
       state.inFlight = false;
       // 在途期间切换过周期：本次失败同样过期，直接补跑新周期
@@ -798,9 +818,9 @@
 
   /** summary 快照回退渲染；成功返回 true（有快照且渲染了 KPI） */
   function renderSummaryFromCache() {
-    var snap = CACHE.readUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, state.period, 'summary');
+    var snap = CACHE.readUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), state.period, 'summary');
     if (!snap) return false;
-    var v = snap.data, d = v.data;
+    var v = snap.data, d = v && v.data ? v.data : {};
     renderKpis({
       requestCount: d.request_count,
       totalTokens: (d.req_tokens || 0) + (d.rsp_tokens || 0),
@@ -828,7 +848,7 @@
     // KPI（summary 快照，含环比）
     if (renderSummaryFromCache()) any = true;
     // 每日 Credit（与 daily 同范围）快照；无快照时 renderTrendChart 回退本月 by-model
-    var creditSnap = CACHE.readUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, state.period, 'dailyCredit');
+    var creditSnap = CACHE.readUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), state.period, 'dailyCredit');
     if (creditSnap) {
       state.cache.creditTrend = creditSnap.data.data || [];
       state.cache.creditTrendPeriod = state.period;
@@ -837,7 +857,7 @@
       state.cache.creditTrendPeriod = null;
     }
     // 趋势图（daily 快照）
-    var trendSnap = CACHE.readUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, state.period, 'daily');
+    var trendSnap = CACHE.readUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), state.period, 'daily');
     if (trendSnap) {
       state.cache.trend = trendSnap.data.data || [];
       renderTrendChart(state.cache.trend);
@@ -846,9 +866,9 @@
     }
     // 分时图（hourly 仅今日周期）
     if (state.period === 'today') {
-      var hourlyCreditSnap = CACHE.readUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, 'today', 'hourlyCredit');
+      var hourlyCreditSnap = CACHE.readUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), 'today', 'hourlyCredit');
       state.cache.hourlyCredit = hourlyCreditSnap ? (hourlyCreditSnap.data.data || []) : null;
-      var hourlySnap = CACHE.readUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, 'today', 'hourly');
+      var hourlySnap = CACHE.readUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), 'today', 'hourly');
       if (hourlySnap) {
         state.cache.hourly = hourlySnap.data.data || [];
         renderHourlyChart(state.cache.hourly);
@@ -856,7 +876,7 @@
       }
     }
     // 模型分布 + 明细表（byModel 快照）
-    var byModelSnap = CACHE.readUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, state.period, 'byModel');
+    var byModelSnap = CACHE.readUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), state.period, 'byModel');
     if (byModelSnap) {
       state.cache.model = byModelSnap.data.data || [];
       state.tableRows = state.cache.model;
@@ -866,15 +886,15 @@
       any = true;
     }
     // 供应商分布
-    var byProviderSnap = CACHE.readUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, state.period, 'byProvider');
+    var byProviderSnap = CACHE.readUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), state.period, 'byProvider');
     if (byProviderSnap) {
       state.cache.provider = byProviderSnap.data.data || [];
       renderProviderChart(state.cache.provider);
       any = true;
     }
     // 月进度条（byModelMonth 或月周期 byModel 快照）
-    var monthSnap = CACHE.readUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, 'month', 'byModelMonth') ||
-      CACHE.readUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, 'month', 'byModel');
+    var monthSnap = CACHE.readUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), 'month', 'byModelMonth') ||
+      CACHE.readUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), 'month', 'byModel');
     if (monthSnap) {
       state.cache.byModelMonth = monthSnap.data.data || [];
       renderQuotaBar(state.cache.byModelMonth);
@@ -888,20 +908,20 @@
   /** 受限/失败时标注数据来源为缓存：所有卡片若为快照渲染，在 Header 时间处汇总标注 */
   function renderStatusFromCache() {
     var parts = [];
-    if (CACHE.readUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, state.period, 'summary')) parts.push('KPI');
-    if (CACHE.readUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, state.period, 'byModel')) parts.push('明细');
-    if (CACHE.readUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, state.period, 'byProvider')) parts.push('分布');
+    if (CACHE.readUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), state.period, 'summary')) parts.push('KPI');
+    if (CACHE.readUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), state.period, 'byModel')) parts.push('明细');
+    if (CACHE.readUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), state.period, 'byProvider')) parts.push('分布');
     return parts.length > 0;
   }
 
   function handleTrend(dailyResult) {
     if (dailyResult.status === 'fulfilled') {
       var rows = dailyResult.value.data || [];
-      CACHE.saveUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, state.period, 'daily', dailyResult.value);
+      CACHE.saveUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), state.period, 'daily', dailyResult.value);
       state.cache.trend = rows;
       renderTrendChart(rows);
     } else {
-      var snap = CACHE.readUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, state.period, 'daily');
+      var snap = CACHE.readUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), state.period, 'daily');
       if (snap) {
         state.cache.trend = snap.data.data || [];
         renderTrendChart(state.cache.trend);
@@ -916,11 +936,11 @@
   function handleHourly(hourlyResult) {
     if (hourlyResult && hourlyResult.status === 'fulfilled') {
       var rows = hourlyResult.value.data || [];
-      CACHE.saveUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, 'today', 'hourly', hourlyResult.value);
+      CACHE.saveUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), 'today', 'hourly', hourlyResult.value);
       state.cache.hourly = rows;
       renderHourlyChart(rows);
     } else {
-      var snap = CACHE.readUsage(state.cfg.gatewayBaseUrl, state.cfg.apiKey, 'today', 'hourly');
+      var snap = CACHE.readUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), 'today', 'hourly');
       if (snap) {
         state.cache.hourly = snap.data.data || [];
         renderHourlyChart(state.cache.hourly);
@@ -1950,16 +1970,19 @@
   function refreshConnBadge() {
     var badge = $('header-conn'), label = $('header-consumer');
     if (!badge || !state.cfg) return;
+    var cfg = state.cfg, gen = state.accountGen;
+    function stale() { return gen !== state.accountGen || cfg !== state.cfg; }
     badge.className = 'conn-badge conn-pending';
     label.textContent = '连接中…';
     badge.title = '正在调用 /v1/models 检测网关连通性…';
-    API.testConnection(state.cfg).then(function (r) {
+    API.testConnection(cfg).then(function (r) {
+      if (stale()) return;
       if (r.ok && !r.restricted) {
         state.consumer = r.consumer;
-        CACHE.saveConsumer(state.cfg.gatewayBaseUrl, state.cfg.apiKey, r.consumer);
+        CACHE.saveConsumer(state.cfg.gatewayBaseUrl, cacheIdentity(), r.consumer);
         setModelCatalog(r.models);
         state.catalogSyncedAt = new Date();
-        CACHE.saveCatalog(state.cfg.gatewayBaseUrl, state.cfg.apiKey, r.models);
+        CACHE.saveCatalog(state.cfg.gatewayBaseUrl, cacheIdentity(), r.models);
         badge.className = 'conn-badge conn-ok';
         label.textContent = r.consumer || '已连接';
         badge.title = '已连接网关，鉴权通过\n消费者：' + (r.consumer || '-') +
@@ -1972,8 +1995,8 @@
         if (state.cache.byModelMonth) renderQuotaBar(state.cache.byModelMonth);
       } else if (r.ok && r.restricted) {
         // Key 有效但被限制（如超量临时封禁）：consumer/目录回退缓存，用量接口照常尝试
-        var cached = CACHE.readCatalog(state.cfg.gatewayBaseUrl, state.cfg.apiKey);
-        state.consumer = CACHE.readConsumer(state.cfg.gatewayBaseUrl, state.cfg.apiKey) || '';
+        var cached = CACHE.readCatalog(state.cfg.gatewayBaseUrl, cacheIdentity());
+        state.consumer = CACHE.readConsumer(state.cfg.gatewayBaseUrl, cacheIdentity()) || '';
         if (cached) {
           setModelCatalog(cached.models);
           state.catalogSyncedAt = new Date(cached.syncedAt);
@@ -2044,7 +2067,7 @@
           // 403：Key 有效但被限制（如超量临时封禁），放行进面板；consumer/目录回退缓存
           state.cfg = cfg;
           var cached = CACHE.readCatalog(cfg.gatewayBaseUrl, cfg.apiKey);
-          state.consumer = CACHE.readConsumer(cfg.gatewayBaseUrl) || '';
+          state.consumer = CACHE.readConsumer(cfg.gatewayBaseUrl, cfg.apiKey) || '';
           if (cached) {
             setModelCatalog(cached.models);
             state.catalogSyncedAt = new Date(cached.syncedAt);
@@ -2074,15 +2097,45 @@
     watchHeaderHeight(); // 面板刚可见时页头高度才可测，进入面板后再量一次
     preloadFromCache();
     refreshConnBadge();
-    loadAll();
+    loadAll().then(function () { prefetchOtherPeriods(); });
+  }
+
+  /** 后台预热未访问周期：只写本地快照，不改当前视图/按钮。 */
+  function prefetchOtherPeriods() {
+    if (!state.cfg || !window.BRU || !BRU.api) return;
+    var id = cacheIdentity();
+    var base = state.cfg.gatewayBaseUrl;
+    var ttl = Math.max(1, Number(window.APP_CONFIG && window.APP_CONFIG.panelDataCacheMinutes) || 2) * 60_000;
+    ['today', 'week', 'month'].forEach(function (p) {
+      if (p === state.period) return;
+      if (CACHE.readUsage(base, id, p, 'summary', ttl)) return;
+      setTimeout(function () {
+        API.panelData(p, state.cfg && state.cfg.accountId).then(function (d) {
+          var payload = {
+            summary: d.summaryRaw && d.summaryRaw.data ? d.summaryRaw : summaryFromTotals(d.totals),
+            byModel: { data: (d.models || []).map(function (m) { return { model: m.model, total_tokens: m.totalTokens, request_count: m.requestCount, credit: m.credit }; }) },
+            byProvider: d.providers || { data: [] },
+            daily: d.daily || { data: [] },
+            dailyCredit: d.dailyCredit || { data: [] },
+            byModelMonth: d.byModelMonth || (p === 'month' ? d.byModel : null) || { data: [] }
+          };
+          CACHE.saveUsage(base, id, p, 'summary', payload.summary);
+          CACHE.saveUsage(base, id, p, 'byModel', payload.byModel);
+          CACHE.saveUsage(base, id, p, 'byProvider', payload.byProvider);
+          CACHE.saveUsage(base, id, p, 'daily', payload.daily);
+          CACHE.saveUsage(base, id, p, 'dailyCredit', payload.dailyCredit);
+          if (payload.byModelMonth) CACHE.saveUsage(base, id, 'month', 'byModelMonth', payload.byModelMonth);
+        }).catch(function () {});
+      }, 0);
+    });
   }
 
   /** 离线优先：进面板同步预载缓存 consumer/目录（testConnection 未返回时也能渲染 Credit 与目录表） */
   function preloadFromCache() {
     if (!state.cfg) return;
-    if (!state.consumer) state.consumer = CACHE.readConsumer(state.cfg.gatewayBaseUrl, state.cfg.apiKey) || '';
+    if (!state.consumer) state.consumer = CACHE.readConsumer(state.cfg.gatewayBaseUrl, cacheIdentity()) || '';
     if (!state.modelCatalog.length) {
-      var cat = CACHE.readCatalog(state.cfg.gatewayBaseUrl, state.cfg.apiKey);
+      var cat = CACHE.readCatalog(state.cfg.gatewayBaseUrl, cacheIdentity());
       if (cat) {
         setModelCatalog(cat.models);
         state.catalogSyncedAt = new Date(cat.syncedAt);
@@ -2216,7 +2269,18 @@
         Array.prototype.forEach.call(document.querySelectorAll('#period-seg button'), function (b) {
           b.classList.toggle('active', b.getAttribute('data-period') === p);
         });
-        loadAll();
+        var ttl = Math.max(1, Number(window.APP_CONFIG && window.APP_CONFIG.panelDataCacheMinutes) || 2) * 60_000;
+        var fresh = CACHE.readUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), p, 'summary', ttl);
+        var shown = false;
+        try { shown = fresh && renderCurrentPeriodFromCache(); } catch (e) {}
+        if (shown) {
+          setKpiState('ready');
+          ['card-trend', 'card-model', 'card-provider', 'card-table'].forEach(function (id) { setCardState($(id), 'ready'); });
+          if (state.period === 'today') setCardState($('card-hourly'), CACHE.readUsage(state.cfg.gatewayBaseUrl, cacheIdentity(), 'today', 'hourly') ? 'ready' : 'loading');
+          CH.resizeAll();
+        } else {
+          loadAll();
+        }
       });
     });
 
@@ -2273,8 +2337,10 @@
       // pool limits); ignore any stale localStorage override so the card always reflects settings.
       var injected = window.APP_CONFIG || {};
       state.cfg = {
-        gatewayBaseUrl: cfg.gatewayBaseUrl.trim().replace(/\/+$/, ''),
-        apiKey: cfg.apiKey.trim(),
+        gatewayBaseUrl: String(cfg.gatewayBaseUrl || '').trim().replace(/\/+$/, ''),
+        apiKey: cfg.proxy ? '' : String(cfg.apiKey || '').trim(),
+        proxy: !!cfg.proxy,
+        accountId: String(cfg.accountId || ''),
         trendDays: cfg.trendDays !== undefined ? Number(cfg.trendDays) : 14,
         theme: cfg.theme || 'auto',
         numberStyle: cfg.numberStyle || 'wan',

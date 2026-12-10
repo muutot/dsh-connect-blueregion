@@ -1,6 +1,6 @@
 {
   "name": "@muutot/dsh-connect-blueregion",
-  "version": "0.1.1",
+  "version": "0.1.4",
   "description": "BlueRegionUsage gateway as a DSH LLM provider with an API-key account pool, key rotation and per-key usage aggregation",
   "type": "module",
   "license": "Apache-2.0",
@@ -24,7 +24,9 @@
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
-    "client": { "platform": "web" },
+    "client": {
+      "platform": "web"
+    },
     "compatibility": {
       "dshReleases": {
         "0.2.1-rc.5": "compatible",

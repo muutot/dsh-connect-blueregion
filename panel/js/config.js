@@ -1,6 +1,6 @@
 /**
  * 配置读取 / 校验 / localStorage 覆盖
- * 优先级：localStorage > config.js（window.APP_CONFIG）
+ * 优先级：DSH 注入（window.APP_CONFIG）账号/网关/限额优先；localStorage 仅保留 UI 偏好
  */
 (function () {
   'use strict';
@@ -28,14 +28,25 @@
     }
   }
 
-  /** 合并配置：localStorage 覆盖 config.js，再补默认值 */
+  /** 合并配置：DSH 注入优先（账号/网关/限额），localStorage 只保留本地 UI 偏好 */
   function load() {
     var fileCfg = (typeof window.APP_CONFIG === 'object' && window.APP_CONFIG) || {};
     var localCfg = readLocal() || {};
     var merged = {};
-    var keys = ['gatewayBaseUrl', 'apiKey', 'trendDays', 'theme', 'numberStyle',
-      'dailyCreditLimit', 'weeklyCreditLimit', 'monthlyCreditLimit'];
-    keys.forEach(function (k) {
+    var injected = !!(fileCfg.proxy || fileCfg.apiKey || fileCfg.gatewayBaseUrl);
+    var localKeys = ['trendDays', 'theme', 'numberStyle'];
+    var accountKeys = ['gatewayBaseUrl', 'apiKey', 'proxy', 'accountId', 'dailyCreditLimit', 'weeklyCreditLimit', 'monthlyCreditLimit'];
+    localKeys.forEach(function (k) {
+      if (localCfg[k] !== undefined && localCfg[k] !== null && localCfg[k] !== '') merged[k] = localCfg[k];
+      else if (fileCfg[k] !== undefined && fileCfg[k] !== null && fileCfg[k] !== '') merged[k] = fileCfg[k];
+      else if (DEFAULTS[k] !== undefined) merged[k] = DEFAULTS[k];
+    });
+    accountKeys.forEach(function (k) {
+      if (injected) {
+        if (fileCfg[k] !== undefined && fileCfg[k] !== null) merged[k] = fileCfg[k];
+        else if (DEFAULTS[k] !== undefined) merged[k] = DEFAULTS[k];
+        return;
+      }
       if (localCfg[k] !== undefined && localCfg[k] !== null && localCfg[k] !== '') merged[k] = localCfg[k];
       else if (fileCfg[k] !== undefined && fileCfg[k] !== null && fileCfg[k] !== '') merged[k] = fileCfg[k];
       else if (DEFAULTS[k] !== undefined) merged[k] = DEFAULTS[k];
@@ -65,7 +76,7 @@
       }
     }
 
-    if (!(cfg.apiKey || '').trim()) {
+    if (!cfg.proxy && !(cfg.apiKey || '').trim()) {
       errors.push('API Key（apiKey）必填');
     }
 

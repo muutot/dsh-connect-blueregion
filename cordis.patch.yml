@@ -24,6 +24,7 @@
         catalogTtlMinutes: 60
         requestTimeoutMs: 60000
         usageCacheMinutes: 5
+        panelDataCacheMinutes: 2
         # 0 = no limit. Set >0 to enable automatic account switching when a key
         # reaches its UTC+8 daily/weekly/monthly Credit limit.
         dailyCreditLimit: 0

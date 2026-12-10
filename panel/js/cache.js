@@ -67,11 +67,13 @@
       s.usage[period + ':' + endpoint] = { at: Date.now(), data: data };
     });
   }
-  function readUsage(gatewayBaseUrl, apiKey, period, endpoint) {
+  function readUsage(gatewayBaseUrl, apiKey, period, endpoint, maxAgeMs) {
     var s = readStore(gatewayBaseUrl, apiKey);
     var snap = s && s.usage && s.usage[period + ':' + endpoint];
     if (!snap) return null;
-    if (Date.now() - snap.at > MAX_AGE_DAYS * 86400 * 1000) return null;
+    var age = Date.now() - snap.at;
+    if (age > MAX_AGE_DAYS * 86400 * 1000) return null;
+    if (typeof maxAgeMs === 'number' && age > maxAgeMs) return null;
     return { data: snap.data, at: snap.at };
   }
   function clear(gatewayBaseUrl, apiKey) {

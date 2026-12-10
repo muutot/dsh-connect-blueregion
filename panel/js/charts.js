@@ -12,6 +12,12 @@
     return document.documentElement.getAttribute('data-theme') === 'dark';
   }
 
+  function escapeHtml(value) {
+    return String(value === null || value === undefined ? '' : value)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
   /**
    * 获取图表实例：已存在则复用（仅 setOption 数据过渡，无重复入场动画），
    * 不存在才 init 创建。主题切换时由 disposeAll 清空后走创建路径。
@@ -212,13 +218,13 @@
         formatter: function (params) {
           var idx = params[0].dataIndex;
           var it = items[idx];
-          var html = it.tipTitle + (it.complete === false ? '（进行中）' : '') + '<br/>';
+          var html = escapeHtml(it.tipTitle) + (it.complete === false ? '（进行中）' : '') + '<br/>';
           params.forEach(function (p) {
             var isCredit = p.seriesName === 'Credit';
             var text = isCredit
               ? (p.value === null || p.value === undefined ? '--' : fmt.credit(p.value))
               : fmt.fullNumber(p.value);
-            html += p.marker + p.seriesName + '：' + text + '<br/>';
+            html += p.marker + escapeHtml(p.seriesName) + '：' + escapeHtml(text) + '<br/>';
           });
           var totalIn = it.uncached + it.cached;
           html += '输入合计：' + fmt.fullNumber(totalIn)
@@ -333,7 +339,7 @@
         formatter: function (p) {
           var d = top[top.length - 1 - p.dataIndex];
           var cached = d.cached_tokens || 0;
-          return p.name
+          return escapeHtml(p.name)
             + '<br/>输入（缓存未命中）：' + fmt.fullNumber(Math.max((d.req_tokens || 0) - cached, 0))
             + '<br/>输入（缓存命中）：' + fmt.fullNumber(cached)
             + '<br/>输出：' + fmt.fullNumber(d.rsp_tokens || 0)
@@ -374,7 +380,7 @@
         textStyle: { color: isDark() ? '#e8e8e8' : '#333', fontSize: 12 },
         formatter: function (p) {
           var d = p.data;
-          return d.name + '<br/>Tokens：' + fmt.fullNumber(d.value)
+          return escapeHtml(d.name) + '<br/>Tokens：' + fmt.fullNumber(d.value)
             + '<br/>请求数：' + fmt.fullNumber(d.requestCount)
             + '<br/>占比：' + fmt.hitRate(d.share);
         }
